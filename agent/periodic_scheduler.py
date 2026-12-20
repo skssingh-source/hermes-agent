@@ -17,6 +17,12 @@ itself; a body that raises is logged at debug and rescheduled — one bad
 callback must never kill the shared thread.  A handle never overlaps itself:
 it is re-queued only once its in-flight run has returned.  A worker-start
 failure never retires the handle: it is re-queued and logged at warning.
+
+``Thread.start()`` never runs under the scheduler's lock.  It waits, without a
+timeout, for the new thread to signal, so a thread that dies first (out of
+memory, python/cpython#140746) hangs its starter forever; under the lock that
+wedged every turn in the process.  A timer thread stuck that way is replaced by
+the next :func:`schedule`.
 """
 
 from __future__ import annotations
@@ -33,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 _THREAD_NAME = "hermes-periodic-scheduler"
 _CALLBACK_THREAD_PREFIX = "hermes-periodic-callback"
+# A worker start normally takes well under a millisecond. Past this the timer thread counts as stuck;
+# replacing one that was only slow is harmless (see ``_claim_timer``).
+_START_STALL_S = 5.0
 
 
 class ScheduledHandle:
@@ -65,49 +74,70 @@ class PeriodicScheduler:
         self._cond = threading.Condition()
         self._heap: list = []  # (due, seq, handle)
         self._seq = itertools.count()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: Optional[threading.Thread] = None  # the timer thread, set by itself
+        # (since, handle) while the timer thread starts a worker that has not reported in yet.
+        self._starting: Optional[tuple[float, ScheduledHandle]] = None
 
     def schedule(self, fn: Callable[[], object], interval: float) -> ScheduledHandle:
         handle = ScheduledHandle(self, fn, float(interval))
         with self._cond:
             self._requeue(handle)
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, name=_THREAD_NAME, daemon=True)
-                self._thread.start()
+            running, replaced = self._timer_running(), self._thread
             self._cond.notify()
+        if not running:
+            if replaced is not None:
+                logger.warning("periodic timer thread died or is stuck starting a worker; replacing it")
+            # Racing callers may each start one; ``_claim_timer`` lets a single thread drive the queue.
+            threading.Thread(target=self._run, name=_THREAD_NAME, daemon=True).start()
         return handle
+
+    def _timer_running(self) -> bool:
+        """Whether a timer thread is alive and not stuck in a worker start (``_cond`` held)."""
+        if self._thread is None or not self._thread.is_alive():
+            return False
+        return self._starting is None or time.monotonic() - self._starting[0] < _START_STALL_S
+
+    def _claim_timer(self) -> bool:
+        """Make the current thread the timer thread, or return False when another one is running
+        (``_cond`` held). Takes over the handle whose worker start the previous one is stuck in."""
+        me = threading.current_thread()
+        if self._thread is not me:
+            if self._timer_running():
+                return False
+            self._thread = me
+            if self._starting is not None:
+                handle = self._starting[1]
+                handle._runner = None
+                if not handle._cancelled:
+                    self._requeue(handle)
+        self._starting = None
+        return True
 
     def _cancel(self, handle: ScheduledHandle, wait: Optional[float]) -> None:
         with self._cond:
             self._retire(handle)
             self._cond.notify()
             runner = handle._runner
-        if wait and runner is not None and threading.current_thread() is not runner:
+        # A worker that is not alive yet finds the handle cancelled and never runs the body.
+        if wait and runner is not None and runner.is_alive() and threading.current_thread() is not runner:
             runner.join(wait)
 
-    def _dispatch(self, handle: ScheduledHandle) -> None:
-        """Start ``handle``'s body on its own worker.  Called with ``_cond`` held
-        so ``cancel`` can never observe a half-set runner."""
-        runner = threading.Thread(
-            target=self._run_callback,
-            args=(handle, handle._fn, handle._context),
-            name=f"{_CALLBACK_THREAD_PREFIX}-{id(handle):x}",
-            daemon=True,
-        )
-        handle._runner = runner
+    def _dispatch(self, handle: ScheduledHandle, runner: threading.Thread) -> None:
+        """Start ``handle``'s worker.  Called without ``_cond``: the start can hang."""
         try:
             runner.start()
         except Exception:
-            handle._runner = None
             logger.warning(
                 "failed to start periodic callback worker %r; retrying in %s s",
                 handle._fn,
                 handle._interval,
                 exc_info=True,
             )
-            if not handle._cancelled:
-                self._requeue(handle)
-                self._cond.notify()
+            with self._cond:
+                if handle._runner is runner:
+                    handle._runner = self._starting = None
+                    if not handle._cancelled:
+                        self._requeue(handle)
 
     @staticmethod
     def _retire(handle: ScheduledHandle) -> None:
@@ -121,7 +151,16 @@ class PeriodicScheduler:
         """Push ``handle``'s next due time (``_cond`` held)."""
         heapq.heappush(self._heap, (time.monotonic() + handle._interval, next(self._seq), handle))
 
-    def _run_callback(self, handle: ScheduledHandle, fn: Callable[[], object], context: Context) -> None:
+    def _run_callback(self, handle: ScheduledHandle) -> None:
+        with self._cond:
+            if handle._runner is not threading.current_thread():
+                return  # started so late that the handle was given to another worker
+            if self._starting is not None and self._starting[1] is handle:
+                self._starting = None
+            fn, context = handle._fn, handle._context
+            if fn is None or context is None:  # cancelled before this worker got going
+                handle._runner = None
+                return
         stop = False
         try:
             stop = context.run(fn) is False
@@ -136,24 +175,36 @@ class PeriodicScheduler:
                     self._requeue(handle)
                 self._cond.notify()
 
-    def _run(self) -> None:
-        while True:
-            with self._cond:
-                while True:
-                    if not self._heap:
-                        self._cond.wait()
-                        continue
-                    due, _, handle = self._heap[0]
-                    if handle._cancelled:
-                        heapq.heappop(self._heap)
-                        continue
-                    delay = due - time.monotonic()
-                    if delay > 0:
-                        self._cond.wait(delay)
-                        continue
+    def _next_run(self) -> Optional[tuple[ScheduledHandle, threading.Thread]]:
+        """Wait for the next due handle and give it a worker; None when another thread is the timer."""
+        with self._cond:
+            if not self._claim_timer():
+                return None
+            while True:
+                if not self._heap:
+                    self._cond.wait()
+                    continue
+                due, _, handle = self._heap[0]
+                if handle._cancelled:
                     heapq.heappop(self._heap)
-                    self._dispatch(handle)
-                    break
+                    continue
+                delay = due - time.monotonic()
+                if delay > 0:
+                    self._cond.wait(delay)
+                    continue
+                heapq.heappop(self._heap)
+                handle._runner = threading.Thread(
+                    target=self._run_callback,
+                    args=(handle,),
+                    name=f"{_CALLBACK_THREAD_PREFIX}-{id(handle):x}",
+                    daemon=True,
+                )
+                self._starting = (time.monotonic(), handle)
+                return handle, handle._runner
+
+    def _run(self) -> None:
+        while (due := self._next_run()) is not None:
+            self._dispatch(*due)
 
 
 _DEFAULT = PeriodicScheduler()
